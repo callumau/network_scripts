@@ -1,0 +1,424 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "cryptography",
+# ]
+# ///
+"""
+Raw ECH (Encrypted Client Hello) test tool.
+
+Sends TLS 1.3 ClientHello with ECH extension via raw TCP socket.
+Uses self-generated keypair (not server's real ECH key) to construct
+the extension. Server will reject inner but connection proceeds as
+plain TLS — middleboxes that block ECH will drop/reset instead.
+
+Default: test.defo.ie
+
+Usage:
+  ./eches [DOMAIN]
+  ./eches --ech false test.defo.ie
+  ./eches --verbose crypto.cloudflare.com
+  uv run --script eches [DOMAIN]
+"""
+
+import argparse
+import struct
+import socket
+import ssl
+import subprocess
+import sys
+import re
+import base64
+from os import urandom
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey, X25519PublicKey
+)
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, PublicFormat
+)
+
+# ── TLS constants ─────────────────────────────────────────────────────
+
+EXT_SUPPORTED_VERSIONS = 0x002b
+EXT_KEY_SHARE = 0x0033
+EXT_SIGNATURE_ALGORITHMS = 0x000d
+EXT_SUPPORTED_GROUPS = 0x000a
+EXT_SERVER_NAME = 0x0000
+EXT_ECH = 0xfe0d
+
+CIPHER_AES128GCM = 0x1301
+CIPHER_AES256GCM = 0x1302
+CIPHER_CHACHA20 = 0x1303
+
+HANDSHAKE_CLIENT_HELLO = 1
+HANDSHAKE_SERVER_HELLO = 2
+HANDSHAKE_ENCRYPTED_EXTENSIONS = 8
+
+CONTENT_TYPE_ALERT = 0x15
+CONTENT_TYPE_HANDSHAKE = 0x16
+
+ALERT_LEVEL_FATAL = 2
+
+KEM_X25519 = 0x0020
+
+Nk = 16
+Nn = 12
+
+SIG_ALGS = [0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807, 0x0808]
+
+# ── TLS encoding helpers ──────────────────────────────────────────────
+
+def vec16(d: bytes) -> bytes:
+    return struct.pack("!H", len(d)) + d
+
+def vec8(d: bytes) -> bytes:
+    return struct.pack("!B", len(d)) + d
+
+def record(ct: int, data: bytes) -> bytes:
+    return struct.pack("!BHH", ct, 0x0301, len(data)) + data
+
+def ext(t: int, d: bytes) -> bytes:
+    return struct.pack("!HH", t, len(d)) + d
+
+def ext_sv() -> bytes:
+    return ext(EXT_SUPPORTED_VERSIONS, vec8(struct.pack("!H", 0x0304)))
+
+def ext_ks() -> tuple[bytes, X25519PrivateKey]:
+    sk = X25519PrivateKey.generate()
+    pk_r = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    return ext(EXT_KEY_SHARE, vec16(struct.pack("!H", KEM_X25519) + vec16(pk_r))), sk
+
+def ext_sa() -> bytes:
+    return ext(EXT_SIGNATURE_ALGORITHMS, vec16(struct.pack(f"!{len(SIG_ALGS)}H", *SIG_ALGS)))
+
+def ext_sg() -> bytes:
+    return ext(EXT_SUPPORTED_GROUPS, vec16(struct.pack("!HH", KEM_X25519, 0x001d)))
+
+def ext_sn(host: str) -> bytes:
+    return ext(EXT_SERVER_NAME, vec16(vec8(host.encode())))
+
+def ext_ech(cid: int, kem: int, enc: bytes, payload: bytes) -> bytes:
+    return ext(EXT_ECH, struct.pack("!BH", cid, kem) + vec16(enc) + vec16(payload))
+
+def ch(random: bytes, ciphers: list[int], exts: list[bytes]) -> bytes:
+    cs = b"".join(struct.pack("!H", c) for c in ciphers)
+    body = b"\x03\x03" + random + vec8(b"") + vec16(cs) + b"\x01\x00" + vec16(b"".join(exts))
+    return struct.pack("!BI", HANDSHAKE_CLIENT_HELLO, len(body))[:4] + body
+
+# ── HPKE Base mode (X25519 + HKDF-SHA256 + AES-128-GCM) ───────────────
+
+def hpke_id() -> bytes:
+    return b"HPKE" + struct.pack("!HHH", KEM_X25519, 0x0001, 0x0001)
+
+def hext(salt: bytes | None, label: bytes, ikm: bytes, sid: bytes) -> bytes:
+    return HKDF(SHA256(), 32, salt=salt if salt else b"\x00"*32, info=b"HPKE-v1" + sid + label + ikm).derive(b"")
+
+def hexp(secret: bytes, label: bytes, info: bytes, length: int, sid: bytes) -> bytes:
+    return HKDFExpand(SHA256(), length, info=b"HPKE-v1" + sid + label + info).derive(secret)
+
+def hpke_setup(pk_r: X25519PublicKey, info: bytes) -> tuple[bytes, dict]:
+    sk_e = X25519PrivateKey.generate()
+    pk_e = sk_e.public_key()
+    dh = sk_e.exchange(pk_r)
+    enc = pk_e.public_bytes(Encoding.Raw, PublicFormat.Raw)
+    pk_rb = pk_r.public_bytes(Encoding.Raw, PublicFormat.Raw)
+    ctx = enc + pk_rb + enc
+    sid = hpke_id()
+    ss = hext(b"", b"shared_secret", dh, sid)
+    sss = hexp(ss, b"expanded", ctx, 32, sid)
+    psk_h = hext(b"", b"psk_id_hash", b"", sid)
+    info_h = hext(b"", b"info_hash", info, sid)
+    ksc = bytes([0x00]) + psk_h + info_h
+    secret = hext(sss, b"secret", b"", sid)
+    key = hexp(secret, b"key", b"", Nk, sid)
+    nonce = hexp(secret, b"base_nonce", b"", Nn, sid)
+    return enc, {"key": key, "nonce": nonce, "seq": 0}
+
+def seal(ctx: dict, aad: bytes, pt: bytes) -> bytes:
+    n = bytes(a ^ b for a, b in zip(ctx["nonce"], ctx["seq"].to_bytes(Nn, "big")))
+    ctx["seq"] += 1
+    return AESGCM(ctx["key"]).encrypt(n, pt, aad)
+
+# ── DNS ECH config fetch (informational) ──────────────────────────────
+
+def fetch_ech_cfg(domain: str) -> bytes | None:
+    for q in [f"_https._tcp.{domain}", domain]:
+        for t in ["HTTPS", "TYPE65"]:
+            try:
+                r = subprocess.run(["dig", "-t", t, q, "+short"], capture_output=True, text=True, timeout=8)
+                for line in r.stdout.strip().split("\n"):
+                    m = re.search(r'\bech=([A-Za-z0-9+/=]+)', line)
+                    if m:
+                        return base64.b64decode(m.group(1))
+            except (subprocess.TimeoutExpired, FileNotFoundError):
+                pass
+    return None
+
+# ── Raw ECH send ───────────────────────────────────────────────────────
+
+def ech_send(domain: str, timeout_s: float = 10) -> dict:
+    """Construct + send ClientHello with ECH extension using ephemeral key."""
+    try:
+        ip = socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except socket.gaierror as e:
+        return {"state": "dns_failure", "error": str(e)}
+
+    # Generate random keypair for ECH test (not matching server's real key)
+    test_pk = X25519PrivateKey.generate()
+    test_pk_r = test_pk.public_key()
+
+    # Inner ClientHello (with real SNI)
+    inner = ch(urandom(32), [CIPHER_AES128GCM], [ext_sv(), ext_sn(domain)])
+    inner_body = inner[4:]
+
+    # HPKE setup with our test key
+    info = b"tls ech" + b"\x00" + b"\x00"  # config_id=0
+    enc, ctx = hpke_setup(test_pk_r, info)
+
+    ech_ext_data = struct.pack("!BH", 0, KEM_X25519) + vec16(enc) + vec16(b"")
+    payload = seal(ctx, ech_ext_data, inner_body)
+
+    # Outer ClientHello
+    e_ks, _ = ext_ks()
+    outer = ch(
+        urandom(32),
+        [CIPHER_AES128GCM, CIPHER_AES256GCM, CIPHER_CHACHA20],
+        [ext_sv(), e_ks, ext_sa(), ext_sg(), ext_ech(0, KEM_X25519, enc, payload)],
+    )
+
+    r: dict = {"domain": domain, "ip": ip, "state": "unknown", "config_id": 0, "payload_len": len(payload)}
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect((ip, 443))
+        sock.sendall(record(CONTENT_TYPE_HANDSHAKE, outer))
+        data = b""
+        while len(data) < 5:
+            c = sock.recv(4096)
+            if not c:
+                break
+            data += c
+        if len(data) < 5:
+            r["state"] = "no_response"
+            return r
+        ct = data[0]
+        rlen = struct.unpack("!H", data[2:4])[0]
+        r["response_ct"] = ct
+        r["record_len"] = rlen
+        frag = data[4:]
+        while len(frag) < rlen:
+            c = sock.recv(4096)
+            if not c:
+                break
+            frag += c
+        r["fragment"] = frag[:rlen]
+
+        if ct == CONTENT_TYPE_HANDSHAKE and frag:
+            mt = frag[0]
+            if mt == HANDSHAKE_SERVER_HELLO:
+                r["state"] = "server_hello"
+            elif mt == HANDSHAKE_ENCRYPTED_EXTENSIONS:
+                r["state"] = "ech_accepted"
+        elif ct == CONTENT_TYPE_ALERT and len(frag) >= 2:
+            r["state"] = "alert"
+            r["alert_level"] = "fatal" if frag[0] == ALERT_LEVEL_FATAL else "warn"
+            r["alert_desc"] = frag[1]
+            if frag[1] == 86:
+                r["state"] = "ech_required"
+    except socket.timeout:
+        r["state"] = "timeout"
+    except ConnectionResetError:
+        r["state"] = "connection_reset"
+    except Exception as e:
+        r["state"] = "error"
+        r["error_detail"] = str(e)
+    finally:
+        sock.close()
+    return r
+
+# ── GREASE ECH ────────────────────────────────────────────────────────
+
+def ech_grease(domain: str, timeout_s: float = 10) -> dict:
+    """Send ClientHello with garbage ECH extension bytes."""
+    try:
+        ip = socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except socket.gaierror as e:
+        return {"state": "dns_failure", "error": str(e)}
+
+    fake_ext = ext_ech(0, KEM_X25519, urandom(32), urandom(128))
+    e_ks, _ = ext_ks()
+    outer = ch(
+        urandom(32),
+        [CIPHER_AES128GCM, CIPHER_AES256GCM, CIPHER_CHACHA20],
+        [ext_sv(), e_ks, ext_sa(), ext_sg(), fake_ext],
+    )
+    r: dict = {"domain": domain, "ip": ip, "state": "unknown"}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect((ip, 443))
+        sock.sendall(record(CONTENT_TYPE_HANDSHAKE, outer))
+        data = b""
+        while len(data) < 5:
+            c = sock.recv(4096)
+            if not c:
+                break
+            data += c
+        if len(data) < 5:
+            r["state"] = "no_response"
+            return r
+        ct = data[0]
+        rlen = struct.unpack("!H", data[2:4])[0]
+        frag = data[4:]
+        while len(frag) < rlen:
+            c = sock.recv(4096)
+            if not c:
+                break
+            frag += c
+        r["response_ct"] = ct
+        r["fragment"] = frag[:rlen]
+        if ct == CONTENT_TYPE_ALERT:
+            r["state"] = "alert"
+            r["alert_level"] = "fatal" if len(frag) >= 1 and frag[0] == ALERT_LEVEL_FATAL else "warn"
+            r["alert_desc"] = frag[1] if len(frag) >= 2 else 0
+        elif ct == CONTENT_TYPE_HANDSHAKE:
+            r["state"] = "handshake_proceeds"
+    except socket.timeout:
+        r["state"] = "timeout"
+    except ConnectionResetError:
+        r["state"] = "connection_reset"
+    except Exception as e:
+        r["state"] = "error"
+        r["error_detail"] = str(e)
+    finally:
+        sock.close()
+    return r
+
+# ── Baseline (no ECH) ─────────────────────────────────────────────────
+
+def baseline(domain: str, timeout_s: float = 10) -> dict:
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        sock = socket.create_connection((domain, 443), timeout=timeout_s)
+        with ctx.wrap_socket(sock, server_hostname=domain) as ss:
+            c = ss.cipher()
+            return {"state": "ok", "cipher": c[0] if c else "?", "tls": ss.version()}
+    except ssl.SSLError as e:
+        return {"state": "ssl_error", "error": str(e)}
+    except socket.timeout:
+        return {"state": "timeout"}
+    except ConnectionResetError:
+        return {"state": "reset"}
+    except Exception as e:
+        return {"state": "error", "error": str(e)}
+
+# ── CLI ────────────────────────────────────────────────────────────────
+
+ALERT_NAMES = {
+    1: "unexpected_message", 2: "bad_record_mac", 10: "unexpected_extension",
+    20: "bad_cert", 21: "unsupported_cert", 40: "handshake_failure",
+    42: "bad_key_share", 50: "decode_error", 51: "decrypt_error",
+    70: "protocol_version", 86: "ech_required", 100: "no_application_protocol",
+    110: "ech_fallback",
+}
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Raw ECH blocking test")
+    p.add_argument("--ech", choices=["true", "grease", "false"], default="true")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("domain", nargs="?", default="test.defo.ie")
+    a = p.parse_args()
+    dom = a.domain
+
+    if a.ech == "false":
+        print(f"⏹ Baseline (no ECH): {dom}")
+        r = baseline(dom)
+        print(f"   State:  {r['state']}")
+        if r.get("cipher"): print(f"   Cipher: {r['cipher']}")
+        if r.get("tls"):    print(f"   TLS:    {r['tls']}")
+        if r.get("error"):  print(f"   Error:  {r['error']}")
+        return
+
+    print(f"⟐ Connecting with ECH: {dom}")
+    fn = ech_grease if a.ech == "grease" else ech_send
+    r = fn(dom)
+
+    # Determine verdict
+    ad = r.get("alert_desc", 0)
+    state = r["state"]
+    blocked_states = {"connection_reset", "timeout", "no_response"}
+    ech_ok = state not in blocked_states and not (state == "alert" and ad in (50, 86))
+    ech_blocked = state in blocked_states or (state == "alert" and ad == 50)
+    verdict = f"\n✅  ECH working — not blocked" if ech_ok else f"\n❌  ECH blocked or rejected"
+
+    # Run baseline first for context
+    print(f"\n⟐ Baseline (no ECH):")
+    br = baseline(dom)
+    print(f"   State: {br['state']}")
+    if br.get("cipher"): print(f"   Cipher: {br['cipher']}")
+    if br.get("tls"):    print(f"   TLS:    {br['tls']}")
+    if br.get("error"):  print(f"   Error:  {br['error']}")
+
+    if br["state"] != "ok" and state in blocked_states:
+        verdict = f"\n⚠️  Baseline failed too — connectivity issue, not ECH-specific"
+    elif br["state"] == "ok" and state in blocked_states:
+        if br.get("tls") and br["tls"] != "TLSv1.3":
+            verdict = f"\n⚠️  ECH needs TLS 1.3 (server negotiated {br['tls']}) — try --ech false to confirm"
+
+    # ECH result details
+    print(f"\n══ ECH Result ══")
+    print(f"   Target:  {r.get('domain', dom)} ({r.get('ip', '?')})")
+    print(f"   State:   {state}")
+    if r.get("alert_desc"):
+        print(f"   Alert:   {r.get('alert_level', '?')} desc={ad}")
+        an = ALERT_NAMES.get(ad, f"unknown({ad})")
+        print(f"   Name:    {an}")
+    if r.get("response_ct"):
+        nm = {0x15: "Alert", 0x16: "Handshake"}
+        print(f"   Reply:   {nm.get(r['response_ct'], hex(r['response_ct']))}")
+    if r.get("payload_len"):
+        print(f"   Chaff:   {r['payload_len']}B encrypted inner")
+
+    if state == "alert" and ad == 2:
+        print("   Note:    server processed ECH extension, decryption failed (expected w/ fake key)")
+    elif state == "alert" and ad == 86:
+        print("   Note:    server requires ECH with valid key")
+    elif state == "alert" and ad == 50:
+        print("   Note:    decode error — ECH ext possibly tampered")
+
+    if r.get("error_detail"):
+        print(f"   Error:   {r['error_detail']}")
+
+    if a.verbose and r.get("fragment"):
+        frag = r["fragment"][:128]
+        print("\n  Hex dump:")
+        for i in range(0, len(frag), 16):
+            hp = " ".join(f"{b:02x}" for b in frag[i:i+16])
+            ap = "".join(chr(b) if 32 <= b < 127 else "." for b in frag[i:i+16])
+            print(f"   {i:04x}: {hp:<48s} {ap}")
+
+    # Verdict
+    print(verdict)
+
+    # DNS info
+    dns = fetch_ech_cfg(dom)
+    if dns:
+        print(f"\n   📡 DNS ECH config ({len(dns)}B via dig)")
+    else:
+        parent = ".".join(dom.split(".")[-2:])
+        if parent != dom:
+            dns = fetch_ech_cfg(parent)
+        if dns:
+            print(f"\n   📡 DNS ECH config at parent {parent} ({len(dns)}B)")
+
+
+if __name__ == "__main__":
+    main()
