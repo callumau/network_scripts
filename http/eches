@@ -3,6 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "cryptography",
+#     "dnspython",
 # ]
 # ///
 """
@@ -144,17 +145,44 @@ def seal(ctx: dict, aad: bytes, pt: bytes) -> bytes:
     ctx["seq"] += 1
     return AESGCM(ctx["key"]).encrypt(n, pt, aad)
 
-# ── DNS ECH config fetch (informational) ──────────────────────────────
+# ── DNS ECH config fetch (informational, cross-platform) ──────────────
+
+def _parse_ech_b64(raw: str) -> bytes | None:
+    for m in [re.search(r'\bech="([A-Za-z0-9+/=]+)"', raw),
+              re.search(r'\bech=([A-Za-z0-9+/=]+)', raw)]:
+        if m:
+            try:
+                return base64.b64decode(m.group(1))
+            except Exception:
+                pass
+    return None
 
 def fetch_ech_cfg(domain: str) -> bytes | None:
+    # Try dnspython first (cross-platform, no subprocess)
+    try:
+        import dns.resolver
+        import dns.rdatatype
+        for q in [f"_https._tcp.{domain}", domain]:
+            try:
+                answers = dns.resolver.resolve(q, dns.rdatatype.HTTPS)
+                for rr in answers:
+                    data = _parse_ech_b64(rr.to_text())
+                    if data:
+                        return data
+            except Exception:
+                continue
+    except ImportError:
+        pass
+    # Fallback: dig subprocess (Linux/macOS/Git Bash)
     for q in [f"_https._tcp.{domain}", domain]:
         for t in ["HTTPS", "TYPE65"]:
             try:
-                r = subprocess.run(["dig", "-t", t, q, "+short"], capture_output=True, text=True, timeout=8)
+                r = subprocess.run(["dig", "-t", t, q, "+short"],
+                                   capture_output=True, text=True, timeout=8)
                 for line in r.stdout.strip().split("\n"):
-                    m = re.search(r'\bech=([A-Za-z0-9+/=]+)', line)
-                    if m:
-                        return base64.b64decode(m.group(1))
+                    data = _parse_ech_b64(line)
+                    if data:
+                        return data
             except (subprocess.TimeoutExpired, FileNotFoundError):
                 pass
     return None
@@ -411,7 +439,7 @@ def main() -> None:
     # DNS info
     dns = fetch_ech_cfg(dom)
     if dns:
-        print(f"\n   📡 DNS ECH config ({len(dns)}B via dig)")
+        print(f"\n   📡 DNS ECH config ({len(dns)}B)")
     else:
         parent = ".".join(dom.split(".")[-2:])
         if parent != dom:
